@@ -916,7 +916,8 @@ export const sessionCommands: SlashCommand[] = [
     help: 'hand off this session to a messaging channel (stays attached here as co-viewer)',
     name: 'handoff',
     run: (arg, ctx) => {
-      if (!ctx.sid) {
+      const sid = ctx.sid
+      if (!sid) {
         ctx.transcript.sys('No active session to hand off yet.')
         return
       }
@@ -932,7 +933,7 @@ export const sessionCommands: SlashCommand[] = [
       ctx.gateway
         .rpc<{ home_name: string; platform: string; queued: boolean; session_key: string }>('handoff.request', {
           platform,
-          session_id: ctx.sid,
+          session_id: sid,
           summarize
         })
         .then(
@@ -944,16 +945,16 @@ export const sessionCommands: SlashCommand[] = [
             const homeLabel = res.home_name ? ` (${res.home_name})` : ''
             const startedAt = Date.now()
             const poll = () => {
-              if (ctx.stale() || !ctx.sid) {
+              if (ctx.stale() || ctx.sid !== sid) {
                 return
               }
               ctx.gateway
                 .rpc<{ error: string; platform: string; state: string }>('handoff.state', {
-                  session_id: ctx.sid
+                  session_id: sid
                 })
                 .then(
                   st => {
-                    if (ctx.stale() || !ctx.sid) {
+                    if (ctx.stale() || ctx.sid !== sid) {
                       return
                     }
                     const elapsed = Date.now() - startedAt
@@ -962,7 +963,7 @@ export const sessionCommands: SlashCommand[] = [
                         ctx.transcript.sys('Handoff status check failed repeatedly; check the destination channel.')
                         return
                       }
-                      setTimeout(poll, 400)
+                      setTimeout(poll, 500)
                       return
                     }
                     const state = st.state ?? ''
@@ -976,15 +977,19 @@ export const sessionCommands: SlashCommand[] = [
                       ctx.transcript.sys(`Handoff failed: ${st.error || 'unknown error'}`)
                       return
                     }
+                    if (state !== 'pending' && state !== 'running') {
+                      ctx.transcript.sys('Handoff ended without completing; check the destination channel.')
+                      return
+                    }
                     if (state === 'pending' && elapsed >= 60_000) {
                       ctx.gateway
                         .rpc<{ failed: boolean; state: string }>('handoff.fail', {
                           error: 'gateway did not claim handoff within 60s',
-                          session_id: ctx.sid
+                          session_id: sid
                         })
                         .then(
                           failRes => {
-                            if (ctx.stale()) {
+                            if (ctx.stale() || ctx.sid !== sid) {
                               return
                             }
                             if (failRes?.state === 'completed') {
@@ -994,13 +999,13 @@ export const sessionCommands: SlashCommand[] = [
                               return
                             }
                             if (failRes?.state === 'running') {
-                              setTimeout(poll, 400)
+                              setTimeout(poll, 500)
                               return
                             }
                             ctx.transcript.sys('Handoff timed out waiting for gateway to claim it.')
                           },
                           () => {
-                            if (!ctx.stale()) {
+                            if (!ctx.stale() && ctx.sid === sid) {
                               ctx.transcript.sys('Handoff timed out waiting for gateway to claim it.')
                             }
                           }
@@ -1011,17 +1016,17 @@ export const sessionCommands: SlashCommand[] = [
                       ctx.transcript.sys('Handoff is taking longer than expected; check the destination channel.')
                       return
                     }
-                    setTimeout(poll, state === 'running' ? 400 : 150)
+                    setTimeout(poll, 500)
                   },
                   () => {
-                    if (ctx.stale() || !ctx.sid) {
+                    if (ctx.stale() || ctx.sid !== sid) {
                       return
                     }
                     if (Date.now() - startedAt >= 60_000) {
                       ctx.transcript.sys('Handoff status check failed repeatedly; check the destination channel.')
                       return
                     }
-                    setTimeout(poll, 400)
+                    setTimeout(poll, 500)
                   }
                 )
             }
