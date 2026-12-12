@@ -22618,6 +22618,11 @@
           "platform": {
             "title": "Platform",
             "type": "string"
+          },
+          "summarize": {
+            "default": false,
+            "title": "Summarize",
+            "type": "boolean"
           }
         },
         "required": [
