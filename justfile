@@ -93,6 +93,11 @@ check-plugin-catalog:
 check-nix:
     nix --extra-experimental-features 'nix-command flakes' flake check . --print-build-logs
 
+# Model-check the TLA+ specs in specs/tla/ (needs Java and tla2tools.jar via TLA2TOOLS_JAR)
+[group('check')]
+check-tla:
+    scripts/hermes-python scripts/tla_check.py
+
 # Run the named test files or directories (pytest flags pass through)
 [group('test')]
 [positional-arguments]
