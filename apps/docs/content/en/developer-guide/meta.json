@@ -1,0 +1,11 @@
+{
+  "title": "Developer Guide",
+  "pages": [
+    "contributing",
+    "worktree-ui-dev",
+    "(architecture)",
+    "(extending)",
+    "(internals)",
+    "(packaging-releases)"
+  ]
+}
