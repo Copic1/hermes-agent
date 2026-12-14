@@ -70,6 +70,9 @@ _HEADER = (
     "#   reading, where the path offers one) and requester_verdict (agree | unattributed).\n"
     "# event=intent: the stop was requested (written before draining); its nonce names the request.\n"
     "# event=exit: how this life ended -- by the process, by the NEXT boot, or by the requester.\n"
+    "# reason=refused_duplicate: a second gateway asked for a home that already has one and exited 0\n"
+    "#   without serving (detail.why says which gate refused it). NOT a failed exit -- a query that\n"
+    "#   counts failed lives must exclude this reason explicitly.\n"
     "# observed_by: mark_exited (the shutdown funnel), atexit, shutdown_watchdog, next_boot,\n"
     "#   requester (the CLI that ordered the stop and outlived the grace).\n"
     "# Caught in-process: graceful shutdown, ordered restart, signals, Windows console /\n"
@@ -288,13 +291,15 @@ def record_exit(
     exit_code: Optional[int], reason: str, *, requester: Optional[str] = None,
     command: Optional[str] = None, signal: Optional[str] = None,
     event: str = "exit", observed_by: str = "process", home: Optional[Path] = None,
-    detail: Optional[dict] = None,
+    detail: Optional[dict] = None, boot_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Append the end-of-life record; the first ``event="exit"`` per process wins.
 
     ``requester``/``command``/``signal`` default to whatever
     :func:`note_shutdown_request` recorded, so the exit line and the intent line
-    agree. Never raises.
+    agree. ``boot_id`` overrides the life id read from the sentinel, for a record
+    written by a process that does NOT own it (a refused duplicate start: the
+    sentinel names the instance that is serving, not this one). Never raises.
     """
     global _exit_written
     request = current_request()
@@ -314,6 +319,8 @@ def record_exit(
             nonce = request.get("nonce")
             if nonce:
                 record["intent_nonce"] = nonce
+        if boot_id:
+            record["boot_id"] = boot_id
         _append(record, home)
     except Exception:
         logger.debug("Failed to append gateway exit record", exc_info=True)

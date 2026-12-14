@@ -219,8 +219,39 @@ def test_taskkill_leaves_a_record_at_the_next_boot(isolated_home):
     assert new_boot != old_boot, "the restart must produce a new boot id"
 
 
-# ------------------------------------------------------------------- console handler
+# ------------------------------------------------------- duplicate-start refusal
 
+
+def test_a_refused_duplicate_start_is_booked_exit_0_not_a_failed_exit(isolated_home):
+    """A second gateway on a home that already has one exits 0 without serving.
+
+    ``refused_duplicate`` is the reason an acceptance query excludes explicitly; the line names
+    the life that refused (its own pid and boot id), not the instance that kept the home.
+    """
+    from gateway import run_bootstrap
+
+    owner = _spawn_sleeper()  # never a gateway-shaped cmdline: the suite's live-system guard blocks those
+    try:
+        from hermes_cli.process_identity import _process_create_time
+
+        _sentinel(isolated_home, pid=owner.pid, create_time=_process_create_time(owner.pid),
+                  boot_id=f"gw:{owner.pid}:1")
+        run_bootstrap._note_refused_duplicate("runtime lock already held", owner.pid)
+
+        exits = [r for r in _records(isolated_home) if r["event"] == "exit"]
+        assert len(exits) == 1
+        row = exits[0]
+        assert row["reason"] == "refused_duplicate"
+        assert row["exit_code"] == 0, "a refused duplicate is not a failed exit"
+        assert row["pid"] == os.getpid(), "the life that refused, not the owner"
+        assert row["boot_id"].startswith(f"gw:{os.getpid()}:"), "its own boot id, not the owner's"
+        assert row["detail"]["owner_pid"] == owner.pid
+        assert row["detail"]["why"] == "runtime lock already held"
+    finally:
+        _stop(owner)
+
+
+# ------------------------------------------------------------------- console handler
 
 def test_console_shutdown_journals_os_shutdown_then_exits(isolated_home, monkeypatch):
     _sentinel(isolated_home)

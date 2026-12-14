@@ -81,6 +81,19 @@ def _this_process_id() -> str:
     return boot_id_for(*_this_process_identity)
 
 
+def current_process_boot_id() -> str:
+    """Boot id of THIS process, whether or not it owns the lifecycle sentinel.
+
+    ``current_boot_id()`` answers "who owns this home", which is the owner's id when another
+    process holds the sentinel -- right for a reader, wrong for a record ABOUT this life (a
+    duplicate-start refusal, say). This is this life's own id.
+    """
+    try:
+        return _this_process_id()
+    except Exception:
+        return ""
+
+
 def _read_sentinel(home: Optional[Path]) -> Optional[dict[str, Any]]:
     try:
         raw = lifecycle_sentinel_path(home).read_text(encoding="utf-8-sig")

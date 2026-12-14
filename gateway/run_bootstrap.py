@@ -328,6 +328,25 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
     return shutdown_signal_handler
 
 
+def _note_refused_duplicate(why: str, owner_pid: Optional[int] = None) -> None:
+    """Journal a duplicate-start refusal: this life exits 0 without ever serving.
+
+    Not a failed exit -- the home already has its gateway and the caller asked for a second one --
+    so the record carries ``exit_code=0`` and ``reason=refused_duplicate``, the reason an
+    acceptance query excludes explicitly. ``exit_record.record_exit`` claims the one exit line, so
+    the funnel that runs afterwards cannot add a second one for this life.
+    """
+    try:
+        from gateway.boot_id import current_process_boot_id
+        from gateway.exit_record import record_exit
+
+        record_exit(0, "refused_duplicate", observed_by="process",
+                    detail={"why": why, "owner_pid": owner_pid},
+                    boot_id=current_process_boot_id())
+    except Exception:
+        logger.debug("Failed to record the duplicate-start refusal", exc_info=True)
+
+
 def _start_gateway_claim_pid_file(force: bool = False) -> bool:
     """Claim the runtime lock + PID file (O_EXCL winner is the authoritative gateway). False = lost."""
     from gateway.run import (_claim_host_gateway_role, logger, os)
@@ -339,15 +358,18 @@ def _start_gateway_claim_pid_file(force: bool = False) -> bool:
     if _current_pid is not None and _current_pid != os.getpid():
         logger.error("Another gateway instance (PID %d) started during our startup. "
                      "Exiting to avoid double-running.", _current_pid)
+        _note_refused_duplicate("another instance started during startup", _current_pid)
         return False
     if not acquire_gateway_runtime_lock():
         logger.error("Gateway runtime lock is already held by another instance. Exiting.")
+        _note_refused_duplicate("runtime lock already held", _current_pid)
         return False
     try:
         write_pid_file()
     except FileExistsError:
         release_gateway_runtime_lock()
         logger.error("PID file race lost to another gateway instance. Exiting.")
+        _note_refused_duplicate("lost the PID-file O_EXCL race", _current_pid)
         return False
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
