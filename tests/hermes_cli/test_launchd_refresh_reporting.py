@@ -1,9 +1,8 @@
 """launchd plist refresh must not report success when launchd never registered the service (#12866)."""
-import subprocess
 from unittest.mock import MagicMock
 
 from hermes_cli import gateway as gw
-from hermes_cli import gateway_service_owner
+from hermes_cli import gateway_launchd, gateway_service_owner
 
 def _stale_plist(tmp_path, monkeypatch, *, registered: bool):
     plist_path = tmp_path / "com.hermes.plist"
@@ -17,7 +16,8 @@ def _stale_plist(tmp_path, monkeypatch, *, registered: bool):
     monkeypatch.setattr(gw, "_append_launchd_reload_log", lambda msg: None)
     monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
     monkeypatch.setattr(gw, "_retry_launchctl_bootstrap_until_registered", lambda *a, **k: registered)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: MagicMock(returncode=0))
+    # The launchctl calls are bounded_probe_runs now (a wedged call must not hang the refresh).
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run", lambda *a, **k: MagicMock(returncode=0))
 
 def test_refresh_reports_registration_outcome(tmp_path, monkeypatch, capsys):
     _stale_plist(tmp_path, monkeypatch, registered=False)

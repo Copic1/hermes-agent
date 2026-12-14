@@ -49,23 +49,56 @@ FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 100
 
 
 
+class _FakePopen:
+    """``Popen`` stand-in for a call whose stdout is a FILE (``_pipe_to_file``): the child writes
+    *payload* into the caller's file, then exits with *returncode* (or raises *error* from
+    ``wait``). No pipes exist here, so there is no reader-thread drain to fake."""
+
+    def __init__(self, argv, *, payload=b"", returncode=0, error=None, **kwargs):
+        self.argv = list(argv)
+        self.stdout = kwargs.get("stdout")
+        self.stdin = kwargs.get("stdin")
+        self.stderr = kwargs.get("stderr")
+        self.returncode = returncode
+        self._payload = payload
+        self._error = error
+        self.killed = 0
+
+    def wait(self, timeout=None):
+        if self.stdout is not None and self._payload:
+            self.stdout.write(self._payload)
+            self.stdout.flush()
+        if self._error is not None:
+            raise self._error
+        return self.returncode
+
+    def kill(self):
+        self.killed += 1
+
+
+def _popen(*, payload: bytes = b"", returncode: int = 0, error=None):
+    """``side_effect`` for patching ``subprocess.Popen``: one fake bound to the caller's kwargs."""
+    def factory(argv, **kwargs):
+        return _FakePopen(argv, payload=payload, returncode=returncode, error=error, **kwargs)
+
+    return factory
+
+
 class TestClipboardChildStdin:
-    def test_probe_uses_devnull_stdin(self):
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
+    def test_probe_goes_through_the_bounded_helper(self):
+        """A clipboard backend that hangs must not freeze the paste: the probe is the bounded
+        helper (which pins the child's stdin to DEVNULL itself), never a bare ``subprocess.run``."""
+        with patch("hermes_cli.clipboard.bounded_probe_run") as probe:
+            probe.return_value = MagicMock(returncode=0)
             assert _probe(["clipboard-tool"], 3, lambda result: result.returncode == 0)
-        assert mock_run.call_args.kwargs["stdin"] == subprocess.DEVNULL
+        assert probe.call_args.args[0] == ["clipboard-tool"]
+        assert probe.call_args.kwargs["timeout"] == 3
 
     def test_pipe_to_file_uses_devnull_stdin(self, tmp_path):
         dest = tmp_path / "out.png"
-
-        def fake_run(_argv, **kwargs):
-            assert kwargs["stdin"] == subprocess.DEVNULL
-            kwargs["stdout"].write(FAKE_PNG)
-            return MagicMock(returncode=0)
-
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        with patch("hermes_cli.clipboard.subprocess.Popen", side_effect=_popen(payload=FAKE_PNG)) as mock_popen:
             assert _pipe_to_file(["clipboard-tool"], dest) is True
+        assert mock_popen.call_args.kwargs["stdin"] == subprocess.DEVNULL
         assert dest.read_bytes() == FAKE_PNG
 
 
@@ -77,7 +110,7 @@ class TestMacosPngpaste:
         def fake_run(cmd, **kw):
             dest.write_bytes(FAKE_PNG)
             return MagicMock(returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_run):
             assert _macos_pngpaste(dest) is True
         assert dest.stat().st_size == len(FAKE_PNG)
 
@@ -86,7 +119,7 @@ class TestMacosPngpaste:
         def fake_run(cmd, **kw):
             dest.write_bytes(b"")
             return MagicMock(returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_run):
             assert _macos_pngpaste(dest) is False
 
 
@@ -96,7 +129,7 @@ class TestMacosHasImage:
         ("«class ut16», «class utf8»", False),
     ])
     def test_image_class_detection(self, stdout, expected):
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.return_value = MagicMock(stdout=stdout, returncode=0)
             assert _macos_has_image() is expected
 
@@ -111,7 +144,7 @@ class TestMacosOsascript:
                 return MagicMock(stdout="«class PNGf», «class ut16»", returncode=0)
             dest.write_bytes(FAKE_PNG)
             return MagicMock(stdout="", returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_run):
             assert _macos_osascript(dest) is True
         assert dest.stat().st_size > 0
 
@@ -123,7 +156,7 @@ class TestMacosOsascript:
             if len(calls) == 1:
                 return MagicMock(stdout="«class PNGf»", returncode=0)
             return MagicMock(stdout="fail", returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_run):
             assert _macos_osascript(dest) is False
 
 
@@ -148,14 +181,14 @@ class TestMacosClipboardFileUrl:
     def test_only_copied_image_files_are_clipboard_images(self, tmp_path, name, expected):
         src = tmp_path / name
         src.write_bytes(FAKE_PNG)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=self._furl_run(src)):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=self._furl_run(src)):
             assert _macos_has_image() is expected
 
     def test_copied_image_file_saves_as_png(self, tmp_path):
         src = tmp_path / "shot.png"
         src.write_bytes(FAKE_PNG)
         dest = tmp_path / "out.png"
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=self._furl_run(src)):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=self._furl_run(src)):
             assert _macos_osascript(dest) is True
         assert dest.read_bytes().startswith(b"\x89PNG")
 
@@ -172,12 +205,12 @@ class TestWslHasImage:
         ("False\n", False),
     ])
     def test_clipboard_image_probe(self, stdout, expected):
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.return_value = MagicMock(stdout=stdout, returncode=0)
             assert _wsl_has_image() is expected
 
     def test_falls_back_to_get_clipboard_image(self):
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.side_effect = [
                 MagicMock(stdout="False\n", returncode=0),
                 MagicMock(stdout="True\n", returncode=0),
@@ -190,7 +223,7 @@ class TestWslSave:
     def test_successful_extraction(self, tmp_path):
         dest = tmp_path / "out.png"
         b64_png = base64.b64encode(FAKE_PNG).decode()
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.return_value = MagicMock(stdout=b64_png + "\n", returncode=0)
             assert _wsl_save(dest) is True
         assert dest.read_bytes() == FAKE_PNG
@@ -198,7 +231,7 @@ class TestWslSave:
 
     def test_invalid_base64(self, tmp_path):
         dest = tmp_path / "out.png"
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.return_value = MagicMock(stdout="not-valid-base64!!!", returncode=0)
             assert _wsl_save(dest) is False
 
@@ -212,7 +245,7 @@ class TestWaylandHasImage:
         ("text/plain\ntext/html\n", False),
     ])
     def test_type_list_detection(self, types, expected):
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.return_value = MagicMock(stdout=types, returncode=0)
             assert _wayland_has_image() is expected
 
@@ -220,40 +253,29 @@ class TestWaylandHasImage:
 class TestWaylandSave:
     def test_png_extraction(self, tmp_path):
         dest = tmp_path / "out.png"
-        calls = []
+        def fake_probe(cmd, **kw):
+            return MagicMock(stdout="image/png\ntext/plain\n", returncode=0)
 
-        def fake_run(cmd, **kw):
-            calls.append(kw)
-            if "--list-types" in cmd:
-                return MagicMock(stdout="image/png\ntext/plain\n", returncode=0)
-            # Extract call — write fake data to stdout file
-            if "stdout" in kw and hasattr(kw["stdout"], "write"):
-                kw["stdout"].write(FAKE_PNG)
-            return MagicMock(returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_probe), \
+             patch("hermes_cli.clipboard.subprocess.Popen", side_effect=_popen(payload=FAKE_PNG)) as mock_popen:
             assert _wayland_save(dest) is True
         assert dest.stat().st_size > 0
-        assert all(kwargs["stdin"] == subprocess.DEVNULL for kwargs in calls)
+        # The extraction streams into the file (no pipe to drain) and still gets DEVNULL stdin.
+        assert mock_popen.call_args.kwargs["stdin"] == subprocess.DEVNULL
 
 
     def test_prefers_png_over_bmp(self, tmp_path):
         """When both PNG and BMP are available, PNG should be preferred."""
         dest = tmp_path / "out.png"
-        calls = []
-        def fake_run(cmd, **kw):
-            calls.append(cmd)
-            if "--list-types" in cmd:
-                return MagicMock(
-                    stdout="image/bmp\nimage/png\ntext/plain\n", returncode=0
-                )
-            if "stdout" in kw and hasattr(kw["stdout"], "write"):
-                kw["stdout"].write(FAKE_PNG)
-            return MagicMock(returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        def fake_probe(cmd, **kw):
+            assert "--list-types" in cmd
+            return MagicMock(stdout="image/bmp\nimage/png\ntext/plain\n", returncode=0)
+
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_probe), \
+             patch("hermes_cli.clipboard.subprocess.Popen", side_effect=_popen(payload=FAKE_PNG)) as mock_popen:
             assert _wayland_save(dest) is True
         # Verify PNG was requested, not BMP
-        extract_cmd = calls[1]
-        assert "image/png" in extract_cmd
+        assert "image/png" in mock_popen.call_args.args[0]
 
 
 # ── X11 (xclip) ─────────────────────────────────────────────────────────
@@ -264,7 +286,7 @@ class TestXclipHasImage:
         ("text/plain\n", False),
     ])
     def test_targets_detection(self, targets, expected):
-        with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+        with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
             mock_run.return_value = MagicMock(stdout=targets, returncode=0)
             assert _xclip_has_image() is expected
 
@@ -272,23 +294,24 @@ class TestXclipHasImage:
 class TestXclipSave:
     def test_image_extraction_success(self, tmp_path):
         dest = tmp_path / "out.png"
-        def fake_run(cmd, **kw):
-            if "TARGETS" in cmd:
-                return MagicMock(stdout="image/png\ntext/plain\n", returncode=0)
-            if "stdout" in kw and hasattr(kw["stdout"], "write"):
-                kw["stdout"].write(FAKE_PNG)
-            return MagicMock(returncode=0)
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+        def fake_probe(cmd, **kw):
+            assert "TARGETS" in cmd
+            return MagicMock(stdout="image/png\ntext/plain\n", returncode=0)
+
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_probe), \
+             patch("hermes_cli.clipboard.subprocess.Popen", side_effect=_popen(payload=FAKE_PNG)):
             assert _xclip_save(dest) is True
         assert dest.stat().st_size > 0
 
     def test_extraction_fails_cleans_up(self, tmp_path):
         dest = tmp_path / "out.png"
-        def fake_run(cmd, **kw):
-            if "TARGETS" in cmd:
-                return MagicMock(stdout="image/png\n", returncode=0)
-            raise subprocess.SubprocessError("pipe broke")
-        with patch("hermes_cli.clipboard.subprocess.run", side_effect=fake_run):
+
+        def fake_probe(cmd, **kw):
+            return MagicMock(stdout="image/png\n", returncode=0)
+
+        popen_error = subprocess.SubprocessError("pipe broke")
+        with patch("hermes_cli.clipboard.bounded_probe_run", side_effect=fake_probe), \
+             patch("hermes_cli.clipboard.subprocess.Popen", side_effect=_popen(error=popen_error)):
             assert _xclip_save(dest) is False
         assert not dest.exists()
 
@@ -327,13 +350,13 @@ class TestWindowsHasImage:
 
     def test_clipboard_has_image(self):
         with patch("hermes_cli.clipboard._get_ps_exe", return_value="powershell"):
-            with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+            with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
                 mock_run.return_value = MagicMock(stdout="True\n", returncode=0)
                 assert _windows_has_image() is True
 
     def test_falls_back_to_get_clipboard_image(self):
         with patch("hermes_cli.clipboard._get_ps_exe", return_value="powershell"):
-            with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+            with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
                 mock_run.side_effect = [
                     MagicMock(stdout="False\n", returncode=0),
                     MagicMock(stdout="True\n", returncode=0),
@@ -351,7 +374,7 @@ class TestWindowsSave:
         dest = tmp_path / "out.png"
         b64_png = base64.b64encode(FAKE_PNG).decode()
         with patch("hermes_cli.clipboard._get_ps_exe", return_value="powershell"):
-            with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+            with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
                 mock_run.return_value = MagicMock(stdout=b64_png + "\n", returncode=0)
                 assert _windows_save(dest) is True
         assert dest.read_bytes() == FAKE_PNG
@@ -360,7 +383,7 @@ class TestWindowsSave:
         dest = tmp_path / "out.png"
         b64_png = base64.b64encode(FAKE_PNG).decode()
         with patch("hermes_cli.clipboard._get_ps_exe", return_value="powershell"):
-            with patch("hermes_cli.clipboard.subprocess.run") as mock_run:
+            with patch("hermes_cli.clipboard.bounded_probe_run") as mock_run:
                 mock_run.side_effect = [
                     MagicMock(stdout="", returncode=1),
                     MagicMock(stdout="", returncode=1),
@@ -382,14 +405,12 @@ class TestConvertToPng:
         dest = tmp_path / "img.png"
         dest.write_bytes(FAKE_BMP)
 
-        side_effect = (
-            (lambda cmd, **kw: MagicMock(returncode=1))
-            if failure == "nonzero-exit"
-            else subprocess.TimeoutExpired("convert", 5)
-        )
+        # A bounded probe that outlives its bound reads as None (a silent miss); a failing convert
+        # reads as its exit code. Both must leave the original bytes in place.
+        outcome = MagicMock(returncode=1) if failure == "nonzero-exit" else None
 
         with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
-            with patch("hermes_cli.clipboard.subprocess.run", side_effect=side_effect):
+            with patch("hermes_cli.clipboard.bounded_probe_run", return_value=outcome):
                 _convert_to_png(dest)
 
         # Original file must still exist with original content

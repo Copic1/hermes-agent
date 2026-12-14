@@ -278,7 +278,7 @@ class TestKillStaleDashboardWindows:
                    return_value=[12345, 12346]), \
              patch("gateway.status.get_process_start_time", return_value=123), \
              patch("hermes_cli._subprocess_compat.pid_is_hermes", return_value=True), \
-             patch("subprocess.run", side_effect=fake_run) as mock_run:
+             patch("hermes_cli.dashboard_procs.bounded_probe_run", side_effect=fake_run) as mock_run:
             _kill_stale_dashboard_processes()
 
         # Each PID triggered a taskkill /PID <n> /F invocation.

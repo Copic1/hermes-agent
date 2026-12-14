@@ -25,6 +25,7 @@ import subprocess
 import pytest
 
 import hermes_cli.gateway as gateway_cli
+from hermes_cli import gateway_launchd
 from hermes_cli import update_cmd
 
 LABEL = "ai.hermes.gateway"
@@ -275,7 +276,9 @@ class TestInvokingProfileIsVerifiedLikeItsSiblings:
             listings.append(argv)
             return subprocess.CompletedProcess(argv, 0, stdout='\t"PID" = 4242;\n', stderr="")
 
-        monkeypatch.setattr(gateway_cli.subprocess, "run", fake_launchctl)
+        # The listing is a bounded_probe_run now (``launchctl list`` goes through it): a wedged
+        # launchctl must surface as the bounded verifier's miss, not as an unbounded drain.
+        monkeypatch.setattr(gateway_launchd, "bounded_probe_run", fake_launchctl)
 
         restarted, failed_or_stale = _run_fleet_restart()
 

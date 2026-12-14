@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_cli.gateway as gateway_cli
+from hermes_cli import gateway_launchd
 
 
 @pytest.fixture
@@ -51,14 +52,16 @@ def launchd_seam(monkeypatch, tmp_path):
         lambda: False,
     )
 
-    def fake_run(cmd, check=False, timeout=None, **kwargs):
+    def fake_run(cmd, *, timeout=None, **kwargs):
         calls.append(cmd)
-        if check and cmd[0] == "launchctl" and cmd[1] == "kickstart" and "-k" in cmd:
+        if cmd[:3] == ["launchctl", "kickstart", "-k"]:
             # The wedged-launchctl shape: kickstart never returns.
             raise gateway_cli.subprocess.TimeoutExpired(cmd, 90)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(gateway_cli.subprocess, "run", fake_run)
+    # launchctl goes through the bounded probe, so the seam is bounded_probe_run (a wedged call
+    # arrives as the TimeoutExpired every caller already owns).
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run", fake_run)
     return calls
 
 

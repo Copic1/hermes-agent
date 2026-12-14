@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape
 from datetime import UTC
 
 from hermes_cli import gateway_service_owner
+from hermes_cli._subprocess_compat import bounded_probe_run
 from hermes_cli.gateway_launcher_viability import definition_launcher_failure
 
 from agent.deadline import poll_until
@@ -26,6 +27,31 @@ from agent.deadline import poll_until
 def _gw():
     from hermes_cli import gateway  # late: the facade imports this module
     return gateway
+
+
+def _run_bounded(argv: list[str], *, timeout: float, check: bool = False,
+                 capture: bool = True) -> subprocess.CompletedProcess:
+    """Bounded ``subprocess.run(argv, timeout=…)`` for launchctl (and the status ``tail``).
+
+    ``run()`` kills only the direct child on ``TimeoutExpired`` and then drains the captured pipes
+    with **no** deadline, so a launchctl helper holding the inherited stdout handle wedges the
+    caller for good. ``bounded_probe_run`` tree-kills and drains with a 1 s deadline instead, while
+    the caller-facing contract stays exactly ``run()``'s: a bounded miss raises
+    ``subprocess.TimeoutExpired`` (never a silent ``None``), ``check=True`` still raises
+    ``CalledProcessError``, and a missing binary still surfaces as ``FileNotFoundError``.
+
+    ``launchd_restart`` / ``launchd_stop`` / the fleet loop all own per-label failure accounting, so
+    a wedged launchctl must arrive as the timeout they already handle. ``capture=False`` keeps
+    ``CalledProcessError.stdout/stderr`` ``None`` for the calls that never captured them.
+    """
+    result = bounded_probe_run(argv, timeout=timeout, raise_on_spawn_failure=True)
+    if result is None:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(
+            result.returncode, argv,
+            result.stdout if capture else None, result.stderr if capture else None)
+    return result
 
 
 def get_launchd_label() -> str:
@@ -44,7 +70,7 @@ def _probe_launchd_domain_for_label(label: str) -> str:
     launchctl_errors = (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError)
     for domain in (gui_domain, user_domain):
         try:
-            subprocess.run(["launchctl", "print", f"{domain}/{label}"], check=True, timeout=5, capture_output=True)
+            _run_bounded(["launchctl", "print", f"{domain}/{label}"], check=True, timeout=5)
             return domain
         except launchctl_errors:
             pass
@@ -52,7 +78,7 @@ def _probe_launchd_domain_for_label(label: str) -> str:
     # Not loaded anywhere: Aqua → gui/<uid>; anything else (Background, loginwindow) → user/<uid>,
     # the pre-probing default and the recommended domain on macOS 26+.
     try:
-        result = subprocess.run(["launchctl", "managername"], timeout=5, **_gw()._CAPTURE_TEXT, check=False)
+        result = _run_bounded(["launchctl", "managername"], timeout=5)
         if "Aqua" in (result.stdout or ""):
             return gui_domain
     except launchctl_errors:
@@ -107,17 +133,16 @@ def _launchctl_bootstrap(domain: str, plist_path, label: str, *, timeout: int = 
     losing auto-start and crash-restart."""
     bootstrap = ["launchctl", "bootstrap", domain, str(plist_path)]
     try:
-        subprocess.run(bootstrap, check=True, timeout=timeout)
+        _run_bounded(bootstrap, check=True, timeout=timeout, capture=False)
     except subprocess.CalledProcessError as exc:
         if exc.returncode != _LAUNCHCTL_BOOTSTRAP_EIO:
             raise
         # Stale registration — bootout the leftover label and bootstrap once more.
         # Captured: the bootout is best-effort (a drained job may already be
         # unloaded), so its expected 3/113/125 stderr must not leak to the terminal.
-        subprocess.run(
-            ["launchctl", "bootout", f"{domain}/{label}"],
-            check=False, timeout=timeout, **_gw()._CAPTURE_TEXT)
-        subprocess.run(bootstrap, check=True, timeout=timeout)
+        _run_bounded(
+            ["launchctl", "bootout", f"{domain}/{label}"], timeout=timeout)
+        _run_bounded(bootstrap, check=True, timeout=timeout, capture=False)
 
 
 def _launchd_reload_log_path() -> Path:
@@ -150,7 +175,7 @@ def _launchctl_supervised_pid(label: str) -> int | None:
     the answer. Domain-agnostic on purpose: ``launchctl print`` domain probes fail on macOS-26 per-user
     domains, which is why the invoking profile verifies through this and not ``_launchd_print_service_pid``."""
     try:
-        result = subprocess.run(["launchctl", "list", label], check=False, timeout=10, **_gw()._CAPTURE_TEXT)
+        result = _run_bounded(["launchctl", "list", label], timeout=10)
     except (subprocess.TimeoutExpired, OSError):
         return None
     if result.returncode != 0:
@@ -601,7 +626,7 @@ def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: f
     may already be unloaded) and captured to keep expected noise off the terminal.
     """
     target = f"{domain}/{label}"
-    subprocess.run(["launchctl", "bootout", target], check=False, timeout=90, **_gw()._CAPTURE_TEXT)
+    _run_bounded(["launchctl", "bootout", target], timeout=90)
     if old_pid is not None and not _gw()._wait_for_pid_exit(old_pid, budget):
         _gw()._append_launchd_reload_log(
             f"old gateway pid {old_pid} still alive after "
@@ -714,7 +739,7 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
         # Runs after the ownership guard above; same domain as the `print-disabled` probe.
         enable = f"gui/{os.getuid()}/{label}"  # windows-footgun: ok — launchd only, never reached on Windows
         try:
-            subprocess.run(["launchctl", "enable", enable], check=False, timeout=30, **_gw()._CAPTURE_TEXT)
+            _run_bounded(["launchctl", "enable", enable], timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -749,9 +774,7 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     if not load:
         # A job left loaded but idle (a parked clean exit) keeps its old definition, and that is
         # what `hermes gateway start` would kickstart instead of loading this plist.
-        subprocess.run(
-            ["launchctl", "bootout", f"{_gw()._launchd_domain()}/{label}"],
-            check=False, timeout=90, **_gw()._CAPTURE_TEXT)
+        _run_bounded(["launchctl", "bootout", f"{_gw()._launchd_domain()}/{label}"], timeout=90)
         print()
         print("✓ Service installed, not started (launchd starts it at your next login)")
         print()
@@ -802,9 +825,8 @@ def launchd_uninstall():
     gateway_service_owner.refuse_foreign_launchd_plist("uninstall")
     plist_path = _gw().get_launchd_plist_path()
     # Captured: uninstalling an already-unloaded job is fine — don't print Boot-out failed: 3.
-    subprocess.run(
-        ["launchctl", "bootout", f"{_launchd_domain()}/{get_launchd_label()}"],
-        check=False, timeout=90, **_gw()._CAPTURE_TEXT)
+    _run_bounded(
+        ["launchctl", "bootout", f"{_launchd_domain()}/{get_launchd_label()}"], timeout=90)
     if plist_path.exists():
         plist_path.unlink()
         print(f"✓ Removed {plist_path}")
@@ -843,7 +865,8 @@ def launchd_start():
 
 
 def _launchctl_kickstart_current(label: str) -> None:
-    subprocess.run(["launchctl", "kickstart", f"{_launchd_domain()}/{label}"], check=True, timeout=30)
+    _run_bounded(["launchctl", "kickstart", f"{_launchd_domain()}/{label}"], check=True,
+                 timeout=30, capture=False)
 
 
 def _launchd_bootstrap_and_kickstart(plist_path: Path, label: str) -> bool:
@@ -871,7 +894,7 @@ def launchd_stop():
     try:
         # Captured: an already-unloaded job (3/113/125) is handled below, so launchctl's own
         # "Boot-out failed: 3" must not print around the ✓ line; e.stderr stays on the raised error.
-        subprocess.run(["launchctl", "bootout", target], check=True, timeout=90, **_gw()._CAPTURE_TEXT)
+        _run_bounded(["launchctl", "bootout", target], check=True, timeout=90)
     except subprocess.CalledProcessError as e:
         # Job already unloaded (3/113/125), or the domain can't be managed at all (5/125, macOS 26+
         # detached-fallback process, issue #23387) — in both cases just fall through to the PID-based kill
@@ -884,7 +907,7 @@ def launchd_stop():
 
 def _launchd_kickstart(label: str, domain: str) -> None:
     """``launchctl kickstart -k domain/label``; raises so callers own per-label failure accounting."""
-    subprocess.run(["launchctl", "kickstart", "-k", f"{domain}/{label}"], check=True, timeout=90, **_gw()._CAPTURE_TEXT)
+    _run_bounded(["launchctl", "kickstart", "-k", f"{domain}/{label}"], check=True, timeout=90)
 
 
 def _wait_for_launchd_service_pid(
@@ -962,14 +985,15 @@ def launchd_restart() -> int | None:
             # the ordinary kickstart flow.)
             print("↻ launchd job was not re-registered by the plist refresh; reloading")
             plist_path = str(_gw().get_launchd_plist_path())
-            subprocess.run(["launchctl", "bootstrap", _gw()._launchd_domain(), plist_path], check=True, timeout=30)
-            subprocess.run(["launchctl", "kickstart", target], check=True, timeout=30)
+            _run_bounded(["launchctl", "bootstrap", _gw()._launchd_domain(), plist_path], check=True,
+                         timeout=30, capture=False)
+            _run_bounded(["launchctl", "kickstart", target], check=True, timeout=30, capture=False)
             _launchd_ok("✓ Service restarted")
             return
         # Captured: an unloaded job (3/113/125) is the expected case below, which
         # prints its own ↻ line — and e.stderr feeds the update_cmd failure diagnostic.
         _gw()._wait_for_api_server_port_free()
-        subprocess.run(["launchctl", "kickstart", "-k", target], check=True, timeout=90, **_gw()._CAPTURE_TEXT)
+        _run_bounded(["launchctl", "kickstart", "-k", target], check=True, timeout=90)
         _launchd_ok("✓ Service restarted")
     except subprocess.CalledProcessError as e:
         if not _launchd_error_indicates_unloaded(e):
@@ -981,10 +1005,11 @@ def launchd_restart() -> int | None:
             # After a drain the job is usually still registered (bootstrap would hit EIO): boot it out first.
             # Captured: best-effort (the job may already be unloaded after the drain),
             # so an expected Boot-out failed: 3 must not leak past the ↻ line below.
-            subprocess.run(["launchctl", "bootout", target], check=False, timeout=90, **_gw()._CAPTURE_TEXT)
+            _run_bounded(["launchctl", "bootout", target], timeout=90)
             plist_path = str(_gw().get_launchd_plist_path())
-            subprocess.run(["launchctl", "bootstrap", _gw()._launchd_domain(), plist_path], check=True, timeout=30)
-            subprocess.run(["launchctl", "kickstart", target], check=True, timeout=30)
+            _run_bounded(["launchctl", "bootstrap", _gw()._launchd_domain(), plist_path], check=True,
+                         timeout=30, capture=False)
+            _run_bounded(["launchctl", "kickstart", target], check=True, timeout=30, capture=False)
         except subprocess.CalledProcessError as e2:
             _gw()._launchd_degrade_or_raise(e2, "launchctl")
             return
@@ -1034,7 +1059,7 @@ def launchd_status(deep: bool = False):
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
     try:
-        result = subprocess.run(["launchctl", "list", label], timeout=10, **_gw()._CAPTURE_TEXT, check=False)
+        result = _run_bounded(["launchctl", "list", label], timeout=10)
         service_listed = result.returncode == 0
         list_output = result.stdout
     except subprocess.TimeoutExpired:
@@ -1092,4 +1117,4 @@ def launchd_status(deep: bool = False):
         if log_file.exists():
             print()
             print("Recent logs:")
-            subprocess.run(["tail", "-20", str(log_file)], timeout=10, check=False)
+            _run_bounded(["tail", "-20", str(log_file)], timeout=10, capture=False)

@@ -19,6 +19,7 @@ import sys
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 from hermes_cli._subprocess_compat import bounded_probe_run
@@ -48,10 +49,20 @@ def probe_bin(tmp_path: Path):
 
 
 def _live_stub_processes(exe: Path) -> list[int]:
-    import psutil
+    """PIDs of the stub, matched by its path in the command line.
 
-    return [p.pid for p in psutil.process_iter(["pid", "exe"])
-            if (p.info.get("exe") or "").lower() == str(exe).lower()]
+    Not by psutil's batched ``exe`` attribute: on this host that comes back ``None`` for these
+    short-lived children, which made the survivor check a silent no-op (it always found nothing).
+    """
+    target = str(exe).lower()
+    found: list[int] = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if target in " ".join(proc.info.get("cmdline") or []).lower():
+                found.append(proc.info["pid"])
+        except (psutil.Error, OSError):
+            continue
+    return found
 
 
 def _assert_tree_gone(exe: Path, what: str) -> None:

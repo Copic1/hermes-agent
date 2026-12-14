@@ -197,7 +197,9 @@ RULES: tuple[Rule, ...] = (
          " the caller forever (it stalled every kanban worker before its first turn). A probe that"
          " inherits our stdio captures no pipe and takes `# health: allow HX019 -- <why>`", "ast",
          include=("hermes_cli/gateway.py", "hermes_cli/doctor_platform.py",
-                  "hermes_cli/doctor_state.py", "hermes_cli/doctor_tools.py")),
+                  "hermes_cli/doctor_state.py", "hermes_cli/doctor_tools.py",
+                  "hermes_cli/clipboard.py", "hermes_cli/dashboard_procs.py",
+                  "hermes_cli/gateway_launchd.py", "hermes_cli/gateway_launchd_runtime.py")),
 )
 
 RULES_BY_ID = {rule.id: rule for rule in RULES}

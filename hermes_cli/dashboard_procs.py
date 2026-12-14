@@ -11,8 +11,12 @@ import sys
 from pathlib import Path
 
 from hermes_cli._startup_fast import is_desktop_ssh_backend_argv
+from hermes_cli._subprocess_compat import bounded_probe_run
 
-_PS_RUN_KWARGS = dict(capture_output=True, text=True, encoding="utf-8", errors="replace")
+# Bound for the process-table scans and the per-PID kill probe. A wedged scan or taskkill must read
+# as "nothing found" / "failed to stop", never as a hung `hermes dashboard --stop`.
+_SCAN_TIMEOUT_S = 10
+_KILL_TIMEOUT_S = 10
 
 
 def _empty_result() -> dict[str, list]:
@@ -42,7 +46,6 @@ def _iter_process_table() -> list[tuple[int, str]]:
         # join indefinitely (#87134). It also passes CREATE_NO_WINDOW: this scan can run from the windowless
         # pythonw.exe desktop/gateway backend during an update, where a bare wmic spawn would pop a console
         # window.
-        from hermes_cli._subprocess_compat import bounded_probe_run
         result = bounded_probe_run(
             ["wmic", "process", "get", "ProcessId,CommandLine", "/FORMAT:LIST"],
             timeout=10, errors="ignore")
@@ -57,9 +60,11 @@ def _iter_process_table() -> list[tuple[int, str]]:
                 _append_row(rows, line[len("ProcessId=") :], current_cmd)
         return rows
     # ps, not `pgrep -f "hermes.*dashboard"` (greedy regex; consistent with gateway pid scan).
-    result = subprocess.run(["ps", "-A", "-o", "pid=,command="], timeout=10, **_PS_RUN_KWARGS, check=False)
-    if result.returncode == 0:
-        for line in getattr(result, "stdout", "").split("\n"):
+    # Bounded for the same reason as the wmic branch above: run()'s post-timeout cleanup joins the
+    # captured-pipe readers with no deadline, so a descendant holding them wedges the scan.
+    result = bounded_probe_run(["ps", "-A", "-o", "pid=,command="], timeout=_SCAN_TIMEOUT_S, errors="replace")
+    if result is not None and result.returncode == 0:
+        for line in result.stdout.split("\n"):
             parts = line.strip().split(None, 1)
             if len(parts) == 2 and "grep" not in line:
                 _append_row(rows, parts[0], parts[1])
@@ -464,7 +469,7 @@ def _is_caller_wrapper_shell(pid: int, ancestors: set[int]) -> bool:
 def _kill_pids_windows(pids: list[int], killed: list[int], failed: list[tuple[int, str]]) -> None:
     """``taskkill /F`` each PID after re-verifying its identity."""
     from gateway.status import get_process_start_time
-    from hermes_cli._subprocess_compat import pid_is_hermes, windows_hide_flags
+    from hermes_cli._subprocess_compat import pid_is_hermes
     # Identity captured right after discovery: a PID reused before the kill fails the check.
     pid_start_times = {pid: get_process_start_time(pid) for pid in pids}
     for pid in pids:
@@ -475,10 +480,10 @@ def _kill_pids_windows(pids: list[int], killed: list[int], failed: list[tuple[in
             elif not pid_is_hermes(pid, expected_start_time=expected_start_time):
                 failed.append((pid, "not hermes-owned or process identity changed"))
             else:
-                result = subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/F"], capture_output=True,
-                    stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                    errors="replace", timeout=10, creationflags=windows_hide_flags(), check=False)
+                cmd = ["taskkill", "/PID", str(pid), "/F"]
+                result = bounded_probe_run(cmd, timeout=_KILL_TIMEOUT_S)
+                if result is None:  # outlived its bound: a failed stop, never a wedged --stop
+                    raise subprocess.TimeoutExpired(cmd, _KILL_TIMEOUT_S)
                 if result.returncode == 0:
                     killed.append(pid)
                 else:
@@ -537,9 +542,8 @@ def _posix_descendants(roots: list[int]) -> dict[int, tuple[int, int | None]]:
     ``_kill_pids_windows`` uses). Empty on scan failure → root-only kill, the historical behaviour.
     """
     from gateway.status import get_process_start_time
-    try:
-        result = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,tty="], timeout=10, **_PS_RUN_KWARGS, check=False)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    result = bounded_probe_run(["ps", "-A", "-o", "pid=,ppid=,tty="], timeout=_SCAN_TIMEOUT_S)
+    if result is None:  # unbounded scan failure or a wedged ps: root-only kill, the historical fallback
         return {}
     children: dict[int, list[tuple[int, str]]] = {}
     parent: dict[int, int] = {}
@@ -893,8 +897,8 @@ def _process_ppid(pid: int) -> int | None:
     try:
         if sys.platform == "win32":
             return None
-        result = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], timeout=5, **_PS_RUN_KWARGS, check=False)
-        if result.returncode != 0 or not result.stdout:
+        result = bounded_probe_run(["ps", "-o", "ppid=", "-p", str(pid)], timeout=5)
+        if result is None or result.returncode != 0 or not result.stdout:
             return None
         return int(result.stdout.strip().split()[0])
     except (ValueError, FileNotFoundError, subprocess.TimeoutExpired, OSError):

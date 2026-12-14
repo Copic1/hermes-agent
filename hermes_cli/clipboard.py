@@ -13,12 +13,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hermes_cli._subprocess_compat import bounded_probe_run, kill_and_drain, windows_hide_flags
 from hermes_constants import is_wsl as _is_wsl
 
 logger = logging.getLogger(__name__)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_TEXT = dict(capture_output=True, text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL)
+# Every clipboard tool here is an interactive-path probe: a backend that leaves a helper holding
+# the inherited stdout handle freezes the paste for good, because ``subprocess.run`` drains the
+# captured pipes after its timeout with no deadline. ``bounded_probe_run`` (text, utf-8,
+# errors="replace", stdin=DEVNULL) is the shape these calls used to spell out.
 _PS_FLAGS = ("-NoProfile", "-NonInteractive")
+# A write is a user action the caller waits on; the fallback chain multiplies it per backend.
+_WRITE_TIMEOUT_S = 10
 _FILE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
 
 
@@ -28,9 +34,14 @@ def _nonempty(path: Path) -> bool:
 
 def _probe(argv: list, timeout: int, ok, *, missing: str | None = None) -> bool:
     """Run a text-mode probe; True when it ran and ``ok(result)`` holds.
-    A missing executable logs *missing* (when given); every other failure is silent."""
+    A missing executable logs *missing* (when given); every other failure is silent.
+
+    Bounded: ``run()``'s post-timeout drain joins the captured-pipe readers with no deadline, so a
+    clipboard helper that inherited stdout could freeze the interactive paste forever.
+    """
     try:
-        return bool(ok(subprocess.run(argv, timeout=timeout, **_TEXT, check=False)))
+        result = bounded_probe_run(argv, timeout=timeout, raise_on_spawn_failure=True)
+        return bool(result is not None and ok(result))
     except FileNotFoundError:
         if missing:
             logger.debug(missing)
@@ -39,10 +50,24 @@ def _probe(argv: list, timeout: int, ok, *, missing: str | None = None) -> bool:
     return False
 
 
-def _pipe_to_file(argv: list, dest: Path) -> bool:
-    """Run *argv* with stdout redirected into *dest*; True when a non-empty file resulted."""
+def _pipe_to_file(argv: list, dest: Path, timeout: float = 5) -> bool:
+    """Run *argv* with stdout redirected into *dest*; True when a non-empty file resulted.
+
+    ``bounded_probe_run`` always captures, so it cannot stand in for a call that streams into a
+    file: this is the ``Popen`` + ``kill_and_drain`` form instead. The wait is bounded and a miss
+    tree-kills and re-raises ``TimeoutExpired`` exactly as ``run()`` did (callers fail open), but
+    it also takes down a helper that inherited the file handle and would otherwise outlive us.
+    """
     with open(dest, "wb") as f:
-        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.DEVNULL, timeout=5, check=True)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.DEVNULL,
+                                creationflags=windows_hide_flags())
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_and_drain(proc, 1)
+            raise
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, argv)
     return _nonempty(dest)
 
 
@@ -120,8 +145,10 @@ def write_clipboard_text(text: str) -> bool:
     succeeded; callers fall back to OSC 52 on False."""
     for argv, kw in _write_clipboard_commands(text.encode("utf-8")):
         try:
-            if subprocess.run(argv, timeout=10, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, **kw, check=False).returncode == 0:
+            # Binary mode: the payload is the exact UTF-8 byte string the backend expects.
+            result = bounded_probe_run(argv, timeout=_WRITE_TIMEOUT_S, text=False,
+                                       raise_on_spawn_failure=True, input=kw.get("input"))
+            if result is not None and result.returncode == 0:
                 return True
         except (OSError, subprocess.SubprocessError):
             continue
@@ -133,8 +160,8 @@ def write_clipboard_text(text: str) -> bool:
 def _osascript(expr: str, timeout: int = 3) -> str:
     """stdout of an osascript expression; "" on any failure."""
     try:
-        r = subprocess.run(["osascript", "-e", expr], timeout=timeout, **_TEXT, check=False)
-        return r.stdout if r.returncode == 0 else ""
+        result = bounded_probe_run(["osascript", "-e", expr], timeout=timeout, raise_on_spawn_failure=True)
+        return result.stdout if result is not None and result.returncode == 0 else ""
     except Exception as e:
         logger.debug("osascript probe failed: %s", e)
         return ""
@@ -174,8 +201,8 @@ def _macos_save_file_image(dest: Path) -> bool:
 def _macos_pngpaste(dest: Path) -> bool:
     """pngpaste (brew install pngpaste) — fastest, cleanest."""
     try:
-        r = subprocess.run(["pngpaste", str(dest)], stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=False)
-        return r.returncode == 0 and _nonempty(dest)
+        result = bounded_probe_run(["pngpaste", str(dest)], timeout=3, raise_on_spawn_failure=True)
+        return result is not None and result.returncode == 0 and _nonempty(dest)
     except FileNotFoundError:
         pass  # pngpaste not installed
     except Exception as e:
@@ -199,8 +226,9 @@ on error
 end try
 '''
     try:
-        r = subprocess.run(["osascript", "-e", script], timeout=5, **_TEXT, check=False)
-        return r.returncode == 0 and "fail" not in r.stdout and _nonempty(dest)
+        result = bounded_probe_run(["osascript", "-e", script], timeout=5, raise_on_spawn_failure=True)
+        return (result is not None and result.returncode == 0 and "fail" not in result.stdout
+                and _nonempty(dest))
     except Exception as e:
         logger.debug("osascript clipboard extract failed: %s", e)
     return False
@@ -266,12 +294,12 @@ def _ps_clipboard(exe: str, timeout: int, label: str, dest: Path | None = None) 
     for check, extract in _PS_IMAGE_STRATEGIES:
         try:
             argv = [exe, *_PS_FLAGS, "-Command", check if dest is None else extract]
-            r = subprocess.run(argv, timeout=timeout, **_TEXT, check=False)
+            result = bounded_probe_run(argv, timeout=timeout, raise_on_spawn_failure=True)
             if dest is None:
-                if r.returncode == 0 and "True" in r.stdout:
+                if result is not None and result.returncode == 0 and "True" in result.stdout:
                     return True
-            elif r.returncode == 0 and r.stdout.strip():
-                dest.write_bytes(base64.b64decode(r.stdout.strip(), validate=True))
+            elif result is not None and result.returncode == 0 and result.stdout.strip():
+                dest.write_bytes(base64.b64decode(result.stdout.strip(), validate=True))
                 if _nonempty(dest):
                     return True
         except FileNotFoundError:
@@ -338,8 +366,8 @@ def _wayland_has_image() -> bool:
 
 def _wayland_save(dest: Path) -> bool:
     try:
-        types_r = subprocess.run(_WL_LIST_TYPES, timeout=3, **_TEXT, check=False)
-        types = types_r.stdout.splitlines() if types_r.returncode == 0 else ()
+        types_r = bounded_probe_run(_WL_LIST_TYPES, timeout=3)
+        types = types_r.stdout.splitlines() if types_r is not None and types_r.returncode == 0 else ()
         mime = next((m for m in _WAYLAND_MIME_PREFERENCE if m in types), None)  # PNG preferred
         if not mime:
             return False
@@ -371,9 +399,8 @@ def _convert_to_png(path: Path) -> bool:
     tmp = path.with_suffix(".bmp")
     try:
         path.rename(tmp)
-        r = subprocess.run(["convert", str(tmp), "png:" + str(path)], stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=5, check=False)
-        if r.returncode == 0 and _nonempty(path):
+        r = bounded_probe_run(["convert", str(tmp), "png:" + str(path)], timeout=5)
+        if r is not None and r.returncode == 0 and _nonempty(path):
             tmp.unlink(missing_ok=True)
             return True
         tmp.rename(path)  # convert failed — restore the original file

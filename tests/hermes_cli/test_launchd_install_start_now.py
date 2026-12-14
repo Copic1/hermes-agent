@@ -5,13 +5,12 @@ no-start install must therefore write the plist without loading it; `hermes gate
 """
 import argparse
 import plistlib
-import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 import hermes_cli.gateway as gateway_cli
-from hermes_cli import gateway_service_owner
+from hermes_cli import gateway_launchd, gateway_service_owner
 from hermes_cli.subcommands.gateway import build_gateway_parser
 
 LABEL = "ai.hermes.gateway"
@@ -52,7 +51,8 @@ def launchd(tmp_path, monkeypatch):
         state.launchctl.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    # launchctl goes through the bounded probe (a wedged call must not hang install/start).
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run", fake_run)
     return state
 
 

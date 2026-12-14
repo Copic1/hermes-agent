@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_cli.gateway as gateway_cli
+from hermes_cli import gateway_launchd
 
 
 LABEL = "ai.hermes.gateway"
@@ -40,7 +41,9 @@ def _forced_install_fixture(tmp_path, monkeypatch):
         events.append(("run", cmd))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(gateway_cli.subprocess, "run", fake_run)
+    # The launchctl call is a bounded_probe_run now (a captured subprocess.run would drain a
+    # wedged launchctl's pipes with no deadline).
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run", fake_run)
     return plist, events
 
 

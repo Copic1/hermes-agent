@@ -2,8 +2,8 @@
 
 ``run()`` kills the direct child on ``TimeoutExpired`` and then drains the captured pipes with no
 deadline, so a descendant holding the inherited stdout handle hangs the caller for ever. The rule is
-scoped to the startup-path modules converted to ``bounded_probe_run`` — that is the gate which keeps
-the class from regrowing there.
+scoped to the modules converted to ``bounded_probe_run`` — that is the gate which keeps the class
+from regrowing there.
 """
 
 from __future__ import annotations
@@ -47,11 +47,11 @@ def waived():
 
 
 @pytest.mark.skipif(not _ratchet_ruff_ready(), reason="needs the pinned ruff (CI installs it)")
-def test_captured_timeout_run_blocks_on_a_startup_path_and_honours_the_waiver(tmp_path, capsys):
+def test_captured_timeout_run_blocks_on_a_converted_module_and_honours_the_waiver(tmp_path, capsys):
     repo, base = _repo(tmp_path)
     tree: dict[str, str | None] = {
         "hermes_cli/gateway.py": _CAPTURED_RUN,
-        "hermes_cli/clipboard.py": _CAPTURED_RUN,  # outside the rule's scope for now
+        "hermes_cli/main.py": _CAPTURED_RUN,  # outside the rule's scope
     }
     code, out = _verdict(repo, base, tree, capsys)
     flagged = {(m[1], int(m[2])) for m in re.finditer(r"^(\S+):(\d+)  HX019", out, re.MULTILINE)}

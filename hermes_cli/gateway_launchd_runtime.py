@@ -33,13 +33,18 @@ def _budget(deadline: float | None, cap: float) -> float:
 
 
 def _launchctl(*args: str, timeout: float) -> subprocess.CompletedProcess[str] | None:
+    """Bounded launchctl probe; ``None`` on spawn failure or a call that outlived *timeout*.
+
+    ``subprocess.run(timeout=)`` would drain the captured pipes with no deadline after killing the
+    direct child, so a helper holding the inherited stdout handle could wedge this (startup) caller.
+    Imported here rather than at module scope: this module is imported by the restart watcher from
+    a bare interpreter that has no ``hermes_cli`` deps yet.
+    """
     if timeout <= 0:
         return None
-    try:
-        return subprocess.run(["launchctl", *args], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    from hermes_cli._subprocess_compat import bounded_probe_run
+
+    return bounded_probe_run(["launchctl", *args], timeout=timeout)
 
 
 class GatewayJob:
@@ -80,11 +85,10 @@ class GatewayJob:
         # Its pid is what gateway_state.json names, so a startup-failure report can match it.
         if self.pid not in (None, wrapper_pid) or not (timeout := _budget(self._deadline, 5)):
             return
-        try:
-            out = subprocess.run(["pgrep", "-P", str(wrapper_pid)], capture_output=True, text=True, encoding="utf-8",
-                                 timeout=timeout, check=False, stdin=subprocess.DEVNULL).stdout.split()
-        except (OSError, subprocess.TimeoutExpired):
-            out = []
+        from hermes_cli._subprocess_compat import bounded_probe_run
+
+        proc = bounded_probe_run(["pgrep", "-P", str(wrapper_pid)], timeout=timeout)
+        out = proc.stdout.split() if proc is not None else []
         self.pid = int(out[0]) if out else wrapper_pid
 
 

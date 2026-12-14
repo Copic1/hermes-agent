@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import gateway as gw
+from hermes_cli import gateway_launchd
 from hermes_cli._launchers import ENTRY_POINTS
 from hermes_cli import gateway_service_owner
 from pm.environments import site_packages
@@ -164,7 +165,10 @@ def test_launchd_start_keeps_the_working_plist_instead_of_reporting_a_broken_one
     monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
     monkeypatch.setattr(gw, "_retry_launchctl_bootstrap_until_registered", lambda *a, **k: True)
     monkeypatch.setattr(gw, "_append_launchd_reload_log", lambda msg: None)
-    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: launchctl.append(argv) or subprocess.CompletedProcess(argv, 0))
+    # launchctl goes through the bounded probe now: a wedged call raises TimeoutExpired
+    # (which callers own) instead of draining its captured pipes with no deadline.
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run",
+                        lambda argv, **kw: launchctl.append(argv) or subprocess.CompletedProcess(argv, 0))
 
     gw.launchd_start()
 
@@ -191,7 +195,10 @@ def test_launchd_restart_after_a_refused_rewrite_restarts_the_kept_job(
     monkeypatch.setattr(gateway_service_owner, "definition_belongs_to_home", lambda *a, **k: True)
     monkeypatch.setattr("gateway.status.get_running_pid", lambda *a, **k: None)
     monkeypatch.setattr(gw, "_wait_for_api_server_port_free", lambda *a, **k: None)
-    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: launchctl.append(argv) or subprocess.CompletedProcess(argv, 0))
+    # launchctl goes through the bounded probe now: a wedged call raises TimeoutExpired
+    # (which callers own) instead of draining its captured pipes with no deadline.
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run",
+                        lambda argv, **kw: launchctl.append(argv) or subprocess.CompletedProcess(argv, 0))
 
     gw.launchd_restart()
 

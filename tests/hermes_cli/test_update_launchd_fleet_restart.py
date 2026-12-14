@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.gateway as gw
+import hermes_cli.gateway_launchd as gateway_launchd
 import hermes_cli.profiles
 from hermes_cli.gateway import (
     _locate_launchd_gateway_service,
@@ -36,6 +37,18 @@ from hermes_cli.update_cmd import (
     _restart_macos_launchd_gateways,
     _warn_incomplete_gateway_fleet_restart,
 )
+
+
+def _patch_launchctl(monkeypatch, fake):
+    """Install *fake* as the launchctl probe of every module that spawns one.
+
+    ``subprocess.run(timeout=)`` is a bounded_probe_run now, and the seam lives in two modules:
+    ``gateway`` owns the domain-explicit probes (``launchd print``/``list``), ``gateway_launchd``
+    the lifecycle calls (bootstrap/bootout/kickstart/managername). Both are patched so a case that
+    routes through either module still sees the fake.
+    """
+    monkeypatch.setattr(gw, "bounded_probe_run", fake)
+    monkeypatch.setattr(gateway_launchd, "bounded_probe_run", fake)
 
 
 pytestmark = pytest.mark.platforms("macos")  # launchd fleet restart is macOS-only; helpers use POSIX os.getuid
@@ -120,7 +133,7 @@ class TestLocateLaunchdGatewayService:
                 return _completed(0, PRINT_RUNNING)
             return _completed(113)
 
-        monkeypatch.setattr(gw.subprocess, "run", fake_run)
+        _patch_launchctl(monkeypatch, fake_run)
         # Simulate a prior current-profile resolution having populated the
         # process-wide cache — per-label lookups must not consult it.
         monkeypatch.setattr(gw, "_resolved_launchd_domain", f"gui/{UID}")
@@ -146,7 +159,7 @@ class TestLocateLaunchdGatewayService:
         )
 
     def test_not_loaded_in_either_domain(self, monkeypatch):
-        monkeypatch.setattr(gw.subprocess, "run", lambda *a, **k: _completed(113))
+        _patch_launchctl(monkeypatch, lambda *a, **k: _completed(113))
         assert _locate_launchd_gateway_service("ai.hermes.gateway-x") == (None, None)
 
     def test_timeout_propagates_to_caller(self, monkeypatch):
@@ -156,7 +169,7 @@ class TestLocateLaunchdGatewayService:
         def fake_run(cmd, **kwargs):
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
 
-        monkeypatch.setattr(gw.subprocess, "run", fake_run)
+        _patch_launchctl(monkeypatch, fake_run)
         with pytest.raises(subprocess.TimeoutExpired):
             _locate_launchd_gateway_service("ai.hermes.gateway-x")
 
@@ -170,7 +183,7 @@ class TestProbeLaunchdDomainForLabel:
                 return _completed(0, "Aqua\n")
             raise AssertionError(f"unexpected command {cmd}")
 
-        monkeypatch.setattr(gw.subprocess, "run", fake_run)
+        _patch_launchctl(monkeypatch, fake_run)
         assert _probe_launchd_domain_for_label("ai.hermes.gateway-x") == f"gui/{UID}"
 
     def test_unloaded_label_defaults_to_user_domain(self, monkeypatch):
@@ -181,7 +194,7 @@ class TestProbeLaunchdDomainForLabel:
                 return _completed(0, "Background\n")
             raise AssertionError(f"unexpected command {cmd}")
 
-        monkeypatch.setattr(gw.subprocess, "run", fake_run)
+        _patch_launchctl(monkeypatch, fake_run)
         assert _probe_launchd_domain_for_label("ai.hermes.gateway-x") == f"user/{UID}"
 
 
@@ -190,7 +203,7 @@ class TestGetServicePidsScoping:
         monkeypatch.setattr(gw, "supports_systemd_services", lambda: False)
         # The all_profiles branch also runs a real ``launchctl list`` prefix scan; a developer
         # box with a live ai.hermes.gateway* fleet would leak its PIDs into the assertion.
-        monkeypatch.setattr(gw.subprocess, "run", lambda *a, **k: _completed(0, ""))
+        _patch_launchctl(monkeypatch, lambda *a, **k: _completed(0, ""))
         monkeypatch.setattr(gw, "get_launchd_label", lambda: "ai.hermes.gateway")
         monkeypatch.setattr(
             gw,
