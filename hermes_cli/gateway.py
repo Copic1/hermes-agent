@@ -3830,8 +3830,9 @@ def _wait_for_gateway_exit(timeout: float = 10.0, force_after: float | None = 5.
                 terminate_pid(pid, force=True, expected_start_time=killed_start)
                 print(f"⚠ Gateway PID {pid} did not exit gracefully; sent SIGKILL")
             except (ProcessLookupError, PermissionError, OSError):
-                if killed_pid is not None:
-                    _record_the_kill()  # already gone: report the death it had
+                # No death record here: PermissionError means the target may still be alive, and a
+                # refused kill must never leave a record of an end that did not happen. A target
+                # that died on its own owns its line (and the next boot books it if it wrote none).
                 return True  # Already gone or we can't touch it.
             force_sent = True
 
