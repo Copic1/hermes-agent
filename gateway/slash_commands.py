@@ -714,6 +714,18 @@ class GatewaySlashCommandsMixin(
         # the cgroup; tini exits with the gateway). The explicit marker covers ``sudo env -i`` wrappers.
         from gateway.restart import is_container_restart_context, is_gateway_supervisor_process
         via_service = is_gateway_supervisor_process() or is_container_restart_context()
+        # Who asked: the channel and user, so the exit log names a requester for an in-chat
+        # restart instead of reading like a spontaneous shutdown.
+        try:
+            from gateway.exit_record import note_shutdown_request
+            platform = event.source.platform.value if event.source and event.source.platform else "unknown"
+            user = getattr(event.source, "user_id", None) if event.source else None
+            note_shutdown_request(
+                f"slash:/restart via {platform}" + (f" user={user}" if user else ""),
+                "/restart", reason="planned_restart",
+            )
+        except Exception:
+            logger.debug("Failed to record the /restart requester", exc_info=True)
         self.request_restart(detached=not via_service, via_service=via_service)
         return None if sent else ack
 

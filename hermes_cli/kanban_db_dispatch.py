@@ -98,6 +98,11 @@ class DispatchResult:
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
+    interrupted: list[str] = field(default_factory=list)
+    """Task ids whose worker died WITH the gateway that spawned it (the run's
+    ``runtime_epoch`` no longer matches the live boot) and went back to
+    ``ready``/``review`` WITHOUT spending a retry. Not a crash: the card never failed.
+    See ``_restart_interrupted``."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by the spawn-failure circuit breaker."""
     timed_out: list[str] = field(default_factory=list)
@@ -1019,12 +1024,73 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    interrupted: bool = False
+    """The gateway life that spawned this worker is gone (boot id changed): the run is
+    ``interrupted``, not ``crashed``, and no retry is spent."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
+        if self.interrupted:
+            return "interrupted"
         return "rate_limited" if self.rate_limited else "crashed"
+
+
+def _current_runtime_epoch() -> str:
+    """Boot id of the live gateway for this board, or ``""`` when none owns it.
+
+    ``""`` (a bare ``hermes kanban dispatch`` tick, or an unwritable sentinel) must never
+    be read as a mismatch: without two known ids a death stays a plain crash.
+    """
+    try:
+        from gateway.boot_id import current_boot_id
+
+        return current_boot_id()
+    except Exception:
+        return ""
+
+
+def _active_run_epoch(conn: sqlite3.Connection, task_id: str) -> str:
+    """``runtime_epoch`` stamped on the task's open run; ``""`` for legacy/absent rows."""
+    try:
+        row = conn.execute(
+            "SELECT runtime_epoch FROM task_runs WHERE task_id = ? AND ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:  # pre-migration board: no such column yet
+        return ""
+    if row is None:
+        return ""
+    value = _kb._row_get(row, "runtime_epoch")
+    return str(value).strip() if value else ""
+
+
+def _restart_interrupted(run_epoch: str, current_epoch: str) -> bool:
+    """True when the run belongs to a gateway life that is no longer the live one.
+
+    Both sides must be known: a missing stamp (legacy run, or no gateway owning the
+    board) is "cannot attribute", and the caller keeps the existing crash booking.
+    """
+    return bool(run_epoch) and bool(current_epoch) and run_epoch != current_epoch
+
+
+def _as_interrupted(
+    dead: _DeadWorker, pid: int, run_epoch: str, current_epoch: str,
+) -> _DeadWorker:
+    """Re-book a crash as a supervisor-restart interruption, keeping the worker's own words."""
+    payload = dict(dead.event_payload)
+    payload.update({
+        "prior_boot_id": run_epoch, "current_boot_id": current_epoch, "interrupted": True,
+    })
+    _head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
+    text = (
+        f"pid {pid} was killed by a gateway restart (run boot {run_epoch} != live boot "
+        f"{current_epoch}); requeued without spending a retry"
+    )
+    if sep:
+        text = f"{text}{sep}{output}"
+    return _DeadWorker(dead.kind, dead.code, text, "interrupted", payload, interrupted=True)
 
 
 def _classify_dead_worker(
@@ -1122,6 +1188,7 @@ class _CrashSweep:
     """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
 
     crashed: list[str] = field(default_factory=list)
+    interrupted: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
@@ -1132,8 +1199,14 @@ class _CrashSweep:
 
 
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
-    """Release every host-local ``running`` task whose worker PID is dead."""
+    """Release every host-local ``running`` task whose worker PID is dead.
+
+    A death inside the SAME gateway boot is a crash; a death whose run was spawned
+    by an older boot (``runtime_epoch`` mismatch) is a supervisor restart and goes
+    to ``sweep.interrupted`` without spending a retry -- see ``_restart_interrupted``.
+    """
     sweep = _CrashSweep()
+    current_epoch = _current_runtime_epoch()
     with _kb.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
@@ -1163,6 +1236,13 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            # A plain crash (nonzero/signalled/unknown exit) whose run was spawned by a
+            # gateway life that is gone is a supervisor restart, not a failed attempt.
+            # Self-classified exits (rate limit, terminal provider, protocol violation)
+            # keep their own verdict: a kill cannot produce them.
+            run_epoch = _active_run_epoch(conn, row["id"])
+            if dead.run_outcome == "crashed" and _restart_interrupted(run_epoch, current_epoch):
+                dead = _as_interrupted(dead, pid, run_epoch, current_epoch)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1201,7 +1281,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
                 )
-            if dead.rate_limited:
+            if dead.interrupted:
+                # Released to ready/review with NO failure booked: ``_account_crashes``
+                # never sees it, so the retry budget and the breaker are untouched.
+                sweep.interrupted.append(row["id"])
+            elif dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
@@ -1297,7 +1381,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     Clean exit while ``running`` is a protocol violation with a bounded
     violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
     wall, released WITHOUT counting a failure and surfaced via the
-    ``_last_rate_limited`` attribute (the return stays crashed-only).
+    ``_last_rate_limited`` attribute (the return stays crashed-only). A worker
+    killed by a gateway restart (the run's ``runtime_epoch`` is not the live
+    boot id) is released as ``interrupted`` and surfaced via
+    ``_last_interrupted`` -- it is not in the return either.
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
@@ -1307,6 +1394,7 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_interrupted = sweep.interrupted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -2019,7 +2107,13 @@ def _run_reclaim_phase(
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
-    result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    # The live gateway's boot id decides which expired claims a restart killed; read once
+    # per tick so every reclaim in it compares against the same life.
+    current_epoch = _current_runtime_epoch()
+    result.reclaimed = _kb.release_stale_claims(
+        conn, failure_limit=failure_limit,
+        interrupted_fn=lambda c, task_id: _restart_interrupted(_active_run_epoch(c, task_id), current_epoch),
+    )
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
@@ -2028,6 +2122,8 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.interrupted.extend(getattr(_kb.release_stale_claims, "_last_interrupted", []))
+    result.interrupted.extend(getattr(detect_crashed_workers, "_last_interrupted", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 

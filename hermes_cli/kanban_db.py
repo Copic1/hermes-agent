@@ -27,7 +27,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import board_project_link, lookup_project, project_from_source_task
@@ -237,7 +237,7 @@ _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable",
+    "skipped_nonspawnable", "interrupted",
 )
 
 
@@ -927,6 +927,11 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- worker_pid after the run ends so a worker that outlives its terminal transition can
     -- still be found and reaped; NULL = legacy row, never signalled.
     worker_started_at   INTEGER,
+    -- Boot id of the gateway life that spawned this run (gateway.boot_id: gw:<pid>:<birth-ms>).
+    -- A run whose stamp no longer matches the live gateway was killed by a supervisor change
+    -- (restart / ordered stop / OS shutdown), so the dispatcher books it `interrupted` and does
+    -- not spend the card's retry budget. NULL = legacy row or no gateway owned the board.
+    runtime_epoch       TEXT,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -2083,6 +2088,19 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     return [(row["id"], row["status"]) for row in rows]
 
 
+def _claim_boot_epoch() -> Optional[str]:
+    """Boot id of the gateway life spawning this run; None when no gateway owns the board.
+
+    Stamped on the run row so the crash sweep can tell "this card failed" (same boot)
+    from "the supervisor restarted under it" (older boot). Never raises."""
+    try:
+        from gateway.boot_id import current_boot_id
+
+        return current_boot_id() or None
+    except Exception:
+        return None
+
+
 def _claim_and_open_run(
     conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
     *, event_extra: Optional[dict] = None, expect_assignee: Optional[str] = None,
@@ -2113,12 +2131,12 @@ def _claim_and_open_run(
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            runtime_epoch, started_at
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
-            lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            lock, expires, trow["max_runtime_seconds"] if trow else None, _claim_boot_epoch(), now,
         ),
     )
     run_id = run_cur.lastrowid
@@ -2278,6 +2296,7 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
 
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
+    interrupted_fn: Optional[Callable[[sqlite3.Connection, str], bool]] = None,
 ) -> int:
     """Reclaim ``running`` tasks whose claim expired; returns the count reclaimed.
 
@@ -2286,6 +2305,12 @@ def release_stale_claims(
     without a worker ever spawning otherwise loops claim -> reclaim -> claim
     with ``consecutive_failures`` stuck at 0, so the breaker never trips.
     ``reclaim_task`` (operator path) deliberately resets the counter instead.
+
+    ``interrupted_fn(conn, task_id)`` answers "a supervisor restart killed this
+    worker, not the card" (kanban_db_dispatch reads the run's ``runtime_epoch``):
+    such a reclaim is recorded as ``interrupted`` and does NOT call
+    ``_record_task_failure``, so the retry budget is untouched. A live-but-wedged
+    worker never takes that branch -- it is a real failure.
 
     A host-local worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
@@ -2307,6 +2332,9 @@ def release_stale_claims(
     """
     now = int(time.time())
     reclaimed = 0
+    # Runs a gateway restart killed: released to ready/review WITHOUT a failure (see the
+    # docstring). Read by kanban_db_dispatch as ``release_stale_claims._last_interrupted``.
+    interrupted_ids: list[str] = []
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
@@ -2325,8 +2353,9 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
-                and not heartbeat_stale):
+        worker_alive = bool(host_local and row["worker_pid"]
+                            and _worker_alive(row["worker_pid"], started_at))
+        if worker_alive and not heartbeat_stale:
             _extend_live_stale_claim(conn, row, now)
             continue
 
@@ -2357,6 +2386,12 @@ def release_stale_claims(
             )
             if cur.rowcount != 1:
                 continue
+            # A supervisor restart, not a card failure: the worker is gone, the run is
+            # stamped with a boot id that is not the live gateway's. A LIVE worker whose
+            # heartbeat went stale is a genuine wedge and stays ``reclaimed``.
+            interrupted = bool(
+                interrupted_fn is not None and not worker_alive and interrupted_fn(conn, row["id"])
+            )
             run_id = _record_reclaim(
                 conn, row["id"], termination,
                 error=error,
@@ -2369,38 +2404,46 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
+                    "interrupted": interrupted,
                 },
+                outcome="interrupted" if interrupted else "reclaimed",
             )
             reclaimed += 1
+            if interrupted:
+                interrupted_ids.append(row["id"])
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
-        _record_task_failure(
-            conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
-            release_claim=False, end_run=False,
-            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
-        )
+        if not interrupted:
+            _record_task_failure(
+                conn, row["id"], error,
+                outcome="reclaimed", failure_limit=failure_limit,
+                release_claim=False, end_run=False,
+                event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
             _fire_kanban_lifecycle_hook(
                 "on_kanban_worker_stale_claim", row["id"], board=get_current_board(),
                 assignee=row["assignee"], run_id=run_id, worker_pid=_opt_int(row["worker_pid"]),
                 heartbeat_stale=bool(heartbeat_stale), retry_status=retry_status,
+                interrupted=bool(interrupted),
             )
+    release_stale_claims._last_interrupted = interrupted_ids  # type: ignore[attr-defined]
     return reclaimed
 
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
+    outcome: str = "reclaimed",
 ) -> Optional[int]:
-    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
+    """Close the active run as ``outcome`` (default ``reclaimed``) and emit that event
     (payload merged with the termination report). Caller holds the txn."""
     run_id = _end_run(
-        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
+        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
     )
     payload.update(termination)
-    _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
+    _append_event(conn, task_id, outcome, payload, run_id=run_id)
     return run_id
 
 
