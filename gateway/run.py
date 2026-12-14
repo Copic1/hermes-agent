@@ -4519,6 +4519,14 @@ def _start_gateway_make_restart_signal_handler(runner):
             "SIGUSR1 received (systemctl reload / hermes gateway restart): performing a graceful "
             "gateway restart — drain active turns, exit, supervisor relaunches. Not an in-process "
             "config reload.")
+        try:
+            from gateway.exit_record import note_shutdown_request
+            note_shutdown_request(
+                "signal", "SIGUSR1 (systemctl reload / hermes gateway restart)",
+                signal="SIGUSR1", reason="planned_restart",
+            )
+        except Exception:
+            logger.debug("Failed to record the SIGUSR1 requester", exc_info=True)
         runner.request_restart(detached=False, via_service=True)
     return restart_signal_handler
 
@@ -4783,6 +4791,12 @@ def _guard_corrupt_user_config() -> None:
 def main():
     """CLI entry point for the gateway."""
     # Before any config-dependent startup (watchdog, DB opens, provider resolution).
+    # The exit log + fault dump come first: a config-fatal exit or a native fault before
+    # the runner exists must still leave a record (stderr is discarded by the .vbs launcher).
+    from gateway.exit_record import install_atexit, install_fault_dump
+
+    _best_effort(install_fault_dump)
+    _best_effort(install_atexit)
     _guard_corrupt_user_config()
     from hermes_cli.resource_limits import apply_malloc_arena_max  # runs before any thread (glibc latches)
 
@@ -4888,8 +4902,14 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
         # fires only for genuine SIGKILL/OOM/VM deaths. Ownership-guarded against an old --replace life.
         from hermes_cli.observability.shared_metrics_process import stamp_exit
         stamp_exit("clean")  # the exit-metrics marker too: os._exit skips its atexit stamp (never raises)
+        from gateway.exit_record import exit_reason
         from gateway.lifecycle_ledger import mark_exited
-        mark_exited(exit_code, reason="graceful_shutdown")
+        # The REQUESTER's reason when one was recorded (planned_restart / os_shutdown / signal_stop),
+        # otherwise the generic one: a restart must not be readable as a plain graceful stop.
+        reason = exit_reason("graceful_shutdown")
+        if reason == "graceful_shutdown" and exit_code not in (0, None):
+            reason = "failed_exit"  # a non-zero code with no request behind it
+        mark_exited(exit_code, reason=reason)
 
     def _flush_metrics() -> None:  # after the clean stamp: a supervisor kill mid-flush is no unclean death
         from hermes_cli.observability.shared_metrics_process import flush_before_hard_exit

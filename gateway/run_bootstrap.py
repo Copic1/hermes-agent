@@ -210,6 +210,35 @@ def _start_gateway_configure_logging(verbosity: Optional[int]) -> None:
             root.setLevel(_stderr_level)
 
 
+def _note_takeover_requester() -> None:
+    """Name a ``--replace`` takeover in the exit log (it is a planned stop, not a crash)."""
+    from gateway.exit_record import note_shutdown_request
+
+    note_shutdown_request(
+        "gateway --replace", "a replacement gateway claimed this home", reason="planned_takeover",
+    )
+
+
+def _note_planned_stop_requester(marker: Optional[dict], signal_name: Optional[str]) -> None:
+    """Name who wrote the planned-stop marker; without one, name the signal that arrived."""
+    from gateway.exit_record import note_planned_stop, note_shutdown_request
+
+    if marker:
+        note_planned_stop(marker, signal=signal_name)
+        return
+    note_shutdown_request(
+        "unattributed", signal_name or "planned stop marker consumed before the handler ran",
+        signal=signal_name, reason="planned_stop",
+    )
+
+
+def _note_signal_requester(signal_name: Optional[str]) -> None:
+    """Name an unplanned signal stop (SIGTERM/SIGINT from a supervisor, operator or kill)."""
+    from gateway.exit_record import note_shutdown_request
+
+    note_shutdown_request("signal", signal_name or "signal", signal=signal_name, reason="signal_stop")
+
+
 def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdown: list):
     """Build the SIGINT/SIGTERM handler; ``_signal_initiated_shutdown[0]`` records an unplanned signal."""
     from gateway.run import (_best_effort, _hermes_home, asyncio, logger, signal)
@@ -226,11 +255,18 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             from gateway.status import consume_planned_stop_marker_for_self
             return consume_planned_stop_marker_for_self()
 
+        # Read-only, and BEFORE the consume above: the marker's ``stopper_pid`` is the only
+        # place the requester of a CLI-issued stop/restart can be named.
+        def _planned_stop_request():
+            from gateway.status import planned_stop_request_for_self
+            return planned_stop_request_for_self()
+
         # Fast (<10ms) sync snapshot: stdlib + /proc, no subprocesses (`ps aux` here once blocked ~3s).
         def _snapshot():
             from gateway.shutdown_forensics import snapshot_shutdown_context
             return snapshot_shutdown_context(received_signal)
 
+        marker_request = _best_effort(_planned_stop_request, "Planned stop request read failed: %s")
         planned_takeover = bool(_best_effort(_takeover, "Takeover marker check failed: %s"))
         planned_stop = received_signal == signal.SIGINT or (
             not planned_takeover and bool(_best_effort(_planned_stop, "Planned stop marker check failed: %s")))
@@ -248,13 +284,24 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             # false, and two services fighting over one home would repeat it every few seconds.
             runner._planned_takeover_shutdown = True
             logger.info("Received %s as a planned --replace takeover — exiting cleanly", sig_name or "SIGTERM")
+            _best_effort(_note_takeover_requester, "Failed to record the takeover requester")
         elif planned_stop:
             logger.info("Received %s as a planned gateway stop — exiting cleanly", sig_name or "SIGTERM/SIGINT")
+            # Name the CLI that wrote the marker; a marker already consumed by the watcher
+            # leaves ``marker_request`` None and the signal line stands instead.
+            _best_effort(
+                lambda: _note_planned_stop_requester(marker_request, sig_name),
+                "Failed to record the planned-stop requester",
+            )
         else:
             # Mirrored onto the runner so _stop_impl suppresses the gateway_state=stopped persist for
             # unexpected signals; operator stops take the `planned_stop` branch and leave it False (DO persist).
             _signal_initiated_shutdown[0] = runner._signal_initiated_shutdown = True
             logger.info("Received %s — initiating shutdown", sig_name or "SIGTERM/SIGINT")
+            _best_effort(
+                lambda: _note_signal_requester(sig_name),
+                "Failed to record the signal requester",
+            )
 
         if _shutdown_ctx is not None:
             def _log_context() -> None:
@@ -379,6 +426,15 @@ async def _start_gateway_start_control_socket(runner):
                     was_waiting = bool(getattr(runner, "_restart_requested", False))
                     from gateway.restart_when_idle import force_restart, request_service_restart
                     accepted = force_restart(runner) if force else request_service_restart(runner)
+                    if accepted:
+                        # The updater asked for this exit; name it before the drain starts so the
+                        # record survives even if the updater's next step is a tree-kill.
+                        from gateway.exit_record import note_shutdown_request
+                        note_shutdown_request(
+                            "updater",
+                            f"pause-for-update via the gateway control socket (force={force})",
+                            reason="service_restart",
+                        )
                     accepted_box.append(accepted)
                     accepted_box.append(runner._describe_active_work())
                     accepted_box.append(bool(accepted and not force and was_waiting))
@@ -1052,6 +1108,19 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         restart_signal_handler = _start_gateway_make_restart_signal_handler(runner)
 
         loop = asyncio.get_running_loop()
+
+        # Windows session end: a clean shutdown / sign-out / console close sends
+        # CTRL_SHUTDOWN/CTRL_CLOSE/CTRL_LOGOFF and then terminates us. Without a handler the
+        # gateway's own stop never ran, so `os_shutdown` was indistinguishable from a crash and
+        # every in-flight worker spent a retry. The handler journals first, then sets this event
+        # (the same wait the normal shutdown uses) inside the OS budget.
+        try:
+            from gateway import console_ctrl
+
+            console_ctrl.install(
+                stop_hook=lambda reason: loop.call_soon_threadsafe(runner._shutdown_event.set))
+        except Exception:
+            logger.debug("Console control handler install failed", exc_info=True)
 
         # Swallow transient network errors from background tasks; one unhandled httpx error would kill us.
         # Issues #31066 / #31110: an unhandled ``telegram.error.TimedOut`` (or peer NetworkError / httpx

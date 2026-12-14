@@ -301,6 +301,13 @@ def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Pa
     evidence: dict[str, Any] = {
         "prior_pid": sentinel.get("pid"), "prior_started_at": sentinel.get("started_at"),
         "prior_start_time": sentinel.get("start_time"),
+        # The life's birth (psutil) beside the claim clock: the two differ by the boot's startup
+        # -- measured at 10.6 s here -- so a reader joining ledger lines on ``start_time`` needs
+        # both, and older lines carry no boot id to bridge the gap.
+        "prior_create_time": sentinel.get("create_time"),
+        # The dead life's own boot id (gateway.boot_id): the naming boot can compare it with
+        # its own and record both, which is what makes "a restart happened" provable.
+        "prior_boot_id": sentinel.get("boot_id"),
     }
     # Enrich with the last heartbeat: last proven liveness and memory at that moment.
     try:
@@ -393,6 +400,28 @@ def _report_unclean_exit(evidence: dict[str, Any], home: Optional[Path], *, defe
                 verdict,
             )
     _append_exit_diag({"ts": _now_iso(), "tag": "gateway.previous_unclean_exit", "pid": os.getpid(), **evidence}, home)
+    # The flat exit log's only record of a death that ran no handler: written by THIS
+    # boot, naming the prior pid/boot id, with signal=unobserved (see exit_record's header).
+    # ``unclean_after_request`` means the life DID journal a stop request and still recorded no
+    # end -- a different finding from an anonymous death, so it must not be logged as one.
+    row: Optional[dict[str, Any]] = None
+    try:
+        from gateway.exit_record import record_unclean_prior_life
+
+        row = record_unclean_prior_life(evidence, home=home)
+    except Exception:
+        logger.debug("Failed to write the unclean-prior-life exit record", exc_info=True)
+    if isinstance(row, dict) and row.get("reason") == "unclean_after_request":
+        cited = (row.get("detail") or {}).get("cited_intent") or {}
+        logger.warning(
+            "Previous gateway life (pid=%s, started_at=%s) exited after a stop was REQUESTED "
+            "(%s by %s at %s) and no process recorded the end -- the requester did not write its "
+            "line either, so the kill is unattributed. last_heartbeat_at=%s suspected_oom=%s",
+            evidence.get("prior_pid"), evidence.get("prior_started_at"),
+            cited.get("reason"), cited.get("requester"), cited.get("ts"),
+            evidence.get("last_heartbeat_at"), evidence.get("suspected_oom", False),
+        )
+        return
     logger.warning(
         "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY (no exit path ran — SIGKILL / OOM / "
         "VM death, or a process kill issued by the agent or one of its descendants, e.g. a pkill/taskkill of "
@@ -458,6 +487,15 @@ def record_startup(home: Optional[Path] = None, *, defer_integrity_check: bool =
         create_time = _process_create_time(os.getpid())
         if create_time is not None:
             claim["create_time"] = create_time
+        # The identity the dispatcher stamps on every worker run it spawns here
+        # (``gateway.boot_id``): a run whose stamp is not this life's was interrupted by the
+        # supervisor change, not failed by the card.
+        try:
+            from gateway.boot_id import boot_id_for
+
+            claim["boot_id"] = boot_id_for(os.getpid(), create_time, claim["start_time"])
+        except Exception:
+            logger.debug("Failed to stamp the lifecycle boot id", exc_info=True)
         # Carry the verdict on the PREVIOUS life on the new sentinel: it is the only
         # machine-readable copy (/api/status reads it to report an OOM restart).
         # Scoped to this life — the next clean exit or boot rewrites the sentinel.
@@ -540,10 +578,20 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
     """Mark the current life as cleanly exited.  Idempotent, never raises.  ``host_memory_pressure``
     (the liveness watchdog's fire-time ``classify_pressure`` verdict) is stamped only when given.
 
+    Also writes this life's ``logs/gateway-exit.log`` record (first exit record per
+    process wins), so every path that funnels here -- the main shutdown tail, the
+    Windows console handler -- leaves the same shape of line.
+
     Only rewrites a sentinel provably owned by this process: during ``--replace``
     the replacement claims it before the old process finishes teardown and must not
     be clobbered.  ``pid=None`` / malformed sentinels have unknown ownership → left alone.
     """
+    try:
+        from gateway.exit_record import record_exit
+
+        record_exit(exit_code, reason, observed_by="mark_exited", home=home)
+    except Exception:
+        logger.debug("Failed to write the gateway exit record", exc_info=True)
     try:
         sentinel = _read_json(get_lifecycle_sentinel_path(home))
         if sentinel is not None and sentinel.get("pid") != os.getpid():
@@ -554,7 +602,7 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
             exited["host_memory_pressure"] = host_memory_pressure
         # Carry the incarnation identity: the Windows start attestation matches a clean exit by
         # PID *and* start time so a reused PID's exit cannot vouch for a different life (#110020).
-        for key in ("start_time", "create_time"):
+        for key in ("start_time", "create_time", "boot_id"):
             if sentinel is not None and sentinel.get(key) is not None:
                 exited[key] = sentinel[key]
         _write_sentinel(exited, home)

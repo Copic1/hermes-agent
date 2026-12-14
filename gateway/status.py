@@ -1923,6 +1923,20 @@ def planned_stop_marker_targets_self() -> bool:
     return parsed is not None and _pid_marker_names_self(parsed[1], parsed[2])
 
 
+def planned_stop_request_for_self() -> Optional[dict[str, Any]]:
+    """The live planned-stop marker's body when it names this process, else ``None``.
+
+    Read-only (``planned_stop_marker_targets_self`` semantics): the shutdown handler
+    reads it to name the requester -- ``stopper_pid`` is the CLI that asked -- and
+    only then consumes it. ``None`` also covers a marker the watcher already
+    consumed, which is why callers must fall back to naming the signal.
+    """
+    parsed = _read_live_pid_marker(_get_planned_stop_marker_path(), _PLANNED_STOP_MARKER_TTL_S)
+    if parsed is None or not _pid_marker_names_self(parsed[1], parsed[2]):
+        return None
+    return parsed[0]
+
+
 def get_running_pid(
     pid_path: Optional[Path] = None, *, cleanup_stale: bool = True
 ) -> Optional[int]:

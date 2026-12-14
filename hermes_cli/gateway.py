@@ -3784,25 +3784,54 @@ _resolved_launchd_domain: str | None = None
 
 
 
-def _wait_for_gateway_exit(timeout: float = 10.0, force_after: float | None = 5.0) -> bool:
+def _wait_for_gateway_exit(timeout: float = 10.0, force_after: float | None = 5.0,
+                           requester: str = "restart") -> bool:
     """Wait up to ``timeout`` s for the gateway (by gateway.pid, not launchd labels, so multiple
-    HERMES_HOMEs work) to exit; SIGKILL it after ``force_after`` s of graceful waiting."""
+    HERMES_HOMEs work) to exit; SIGKILL it after ``force_after`` s of graceful waiting.
+
+    ``requester`` names the actor in ``logs/gateway-exit.log``: a life that outlives its grace is
+    killed with TerminateProcess/SIGKILL, which runs no code in the target, so the process that
+    ordered the kill writes the exit line -- AFTER the pid is gone, never before, or a refused kill
+    would leave a death record for a live process. ``exit_record.record_requester_exit`` is
+    idempotent per life, so a clean exit that won the race keeps its own line.
+    """
     from gateway.status import get_process_start_time
     deadline = time.monotonic() + timeout
     force_deadline = (time.monotonic() + force_after) if force_after is not None else None
     force_sent = False
+    killed_pid: int | None = None
+    killed_start: float | None = None
+
+    def _record_the_kill() -> None:
+        # The kill landed (the pid is gone). Name the life it ended, its own start reading
+        # captured before the kill, and the request this answers.
+        try:
+            from gateway import exit_record
+
+            exit_record.record_requester_exit(
+                killed_pid, start_time=killed_start, signal=None, actor=requester,
+                detail={"grace_s": force_after, "timeout_s": timeout},
+            )
+        except Exception:
+            logger.debug("Failed to record the requester exit line", exc_info=True)
 
     while time.monotonic() < deadline:
         pid = gateway_service_writes.running_gateway_pid()
         if pid is None:
+            if killed_pid is not None:
+                _record_the_kill()
             return True  # Process exited cleanly.
 
         if force_deadline is not None and not force_sent and time.monotonic() >= force_deadline:
             # Grace period expired — force-kill the specific PID.
             try:
-                terminate_pid(pid, force=True, expected_start_time=get_process_start_time(pid))
+                killed_start = get_process_start_time(pid)
+                killed_pid = pid
+                terminate_pid(pid, force=True, expected_start_time=killed_start)
                 print(f"⚠ Gateway PID {pid} did not exit gracefully; sent SIGKILL")
             except (ProcessLookupError, PermissionError, OSError):
+                if killed_pid is not None:
+                    _record_the_kill()  # already gone: report the death it had
                 return True  # Already gone or we can't touch it.
             force_sent = True
 
@@ -3813,6 +3842,8 @@ def _wait_for_gateway_exit(timeout: float = 10.0, force_after: float | None = 5.
     if remaining_pid is not None:
         print(f"⚠ Gateway PID {remaining_pid} still running after {timeout}s — restart may fail")
         return False
+    if killed_pid is not None:
+        _record_the_kill()
     return True
 
 
@@ -5215,7 +5246,7 @@ def _restart_all_as_host(owner, system: bool, detach: bool = False, owe_online_n
         total = kill_gateway_processes(all_profiles=True) + (1 if service_stopped else 0)
         if total:
             print(f"✓ Stopped {total} gateway process(es) across all profiles")
-    _wait_for_gateway_exit(timeout=10.0, force_after=5.0)
+    _wait_for_gateway_exit(timeout=10.0, force_after=5.0, requester="restart")
     _wait_for_api_server_port_free()
     # Retract the stopped owner's rendezvous record. Leaving it made this very function a silent
     # no-op: the re-entered `gateway run` below read the corpse's record and ATTACHED to it.
@@ -5327,7 +5358,7 @@ def _cmd_restart(args):
 
     if stop_profile_gateway():
         print("✓ Stopped gateway for this profile")
-    _wait_for_gateway_exit(timeout=10.0, force_after=5.0)
+    _wait_for_gateway_exit(timeout=10.0, force_after=5.0, requester="restart")
     _wait_for_api_server_port_free()
     _forget_host_gateway_probe()
     print("Starting gateway...")
